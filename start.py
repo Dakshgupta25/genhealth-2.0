@@ -64,6 +64,23 @@ def get_default_ollama_config():
     return base_url, model_name
 
 
+def check_database_status():
+    """Checks if PostgreSQL database is reachable."""
+    print("\n[*] Checking PostgreSQL Database...")
+    try:
+        # Load env to check DATABASE_URL
+        from app.config import settings
+        import psycopg2
+        conn = psycopg2.connect(settings.DATABASE_URL, connect_timeout=3)
+        conn.close()
+        print("  [+] PostgreSQL Database connected successfully.")
+        return True
+    except Exception as exc:
+        print(f"  [!] PostgreSQL connection note: {exc}")
+        print("      (FastAPI will start, but database-dependent features will need PostgreSQL running)")
+        return False
+
+
 def check_ollama_status(base_url: str):
     """Checks if Ollama server is reachable and returns the list of loaded model tags."""
     try:
@@ -71,7 +88,7 @@ def check_ollama_status(base_url: str):
             f"{base_url.rstrip('/')}/api/tags",
             headers={"User-Agent": "GenHealth-Launcher"},
         )
-        with urllib.request.urlopen(req, timeout=2.5) as resp:
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             models = [m.get("name", "") for m in data.get("models", [])]
             return True, models
@@ -132,6 +149,20 @@ def ensure_ollama_and_qwen(base_url: str, model_name: str, procs: list):
         return "Offline (Fallback to Gemini)"
 
 
+def wait_for_backend_health(url="http://127.0.0.1:8000/health", timeout=12):
+    """Polls backend health check until it responds 200 OK or times out."""
+    start = time.time()
+    while time.time() - start < timeout:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "GenHealth-Launcher"})
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
+                if resp.status == 200:
+                    return True
+        except Exception:
+            time.sleep(0.5)
+    return False
+
+
 def main():
     default_url, default_model = get_default_ollama_config()
 
@@ -147,6 +178,11 @@ def main():
         action="store_true",
         dest="no_qwen",
         help="Skip starting/checking Ollama and Qwen Vision AI",
+    )
+    parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="Do not auto-open default web browser",
     )
     parser.add_argument(
         "--model",
@@ -190,9 +226,16 @@ def main():
     )
     procs.append(("FastAPI Backend", backend_proc))
 
+    # Verify backend is online
+    backend_ready = wait_for_backend_health("http://127.0.0.1:8000/health", timeout=10)
+    if backend_ready:
+        print("  [+] FastAPI Backend is healthy and ready on http://127.0.0.1:8000")
+    else:
+        print("  [!] Backend starting up in background (or check console for errors).")
+
     # 3. Launch Standalone ML Playground (if requested)
     if args.playground:
-        print("[*] Starting Hereditary ML Model Testing Playground on http://127.0.0.1:8001 ...")
+        print("\n[*] Starting Hereditary ML Model Testing Playground on http://127.0.0.1:8001 ...")
         playground_proc = subprocess.Popen(
             [python_bin, "-m", "hereditary_risk.model_test_server.app"],
             cwd=str(BACKEND_DIR),
@@ -202,18 +245,22 @@ def main():
 
     # 4. Launch Frontend with Vite Hot Module Replacement (HMR)
     print("\n[3/4] Starting Vite Frontend on http://localhost:5173 ...")
+    npm_cmd = shutil.which("npm.cmd") or shutil.which("npm") or "npm"
     frontend_proc = subprocess.Popen(
-        "npm run dev",
-        shell=True,
+        [npm_cmd, "run", "dev"],
         cwd=str(FRONTEND_DIR),
         env=env,
     )
     procs.append(("Vite Frontend", frontend_proc))
 
     # 5. Open Browser
-    print("\n[4/4] Opening browser at http://localhost:5173 ...")
-    time.sleep(2.5)
-    webbrowser.open("http://localhost:5173")
+    if not args.no_browser:
+        print("\n[4/4] Opening browser at http://localhost:5173 ...")
+        time.sleep(2.0)
+        try:
+            webbrowser.open("http://localhost:5173")
+        except Exception:
+            pass
 
     print("\n" + "=" * 65)
     print(" GenHealth 2.0 is RUNNING!")
@@ -228,7 +275,7 @@ def main():
     print("=" * 65 + "\n")
 
     def handle_exit(signum=None, frame=None):
-        print("\nShutting down GenHealth servers...")
+        print("\nShutting down GenHealth servers cleanly...")
         for name, proc in procs:
             try:
                 if os.name == "nt":
@@ -249,6 +296,11 @@ def main():
 
     try:
         while True:
+            # Monitor running processes
+            for name, proc in procs:
+                ret = proc.poll()
+                if ret is not None:
+                    print(f"\n[!] Warning: {name} process exited unexpectedly with code {ret}.")
             time.sleep(1)
     except KeyboardInterrupt:
         handle_exit()
